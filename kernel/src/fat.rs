@@ -159,14 +159,18 @@ impl Fat {
         None
     }
 
-    /// Zero a cluster's data sectors — a fresh directory is just a run of
-    /// 0x00 end-of-directory markers.
-    fn zero_cluster(&self, cluster: u32) {
+    /// Set up a new folder's cluster: `.` and `..` first, the rest zeroed.
+    /// Folders are only ever created in the root, so `..` is cluster 0.
+    fn init_dir_cluster(&self, cluster: u32) -> bool {
         let first_sector = self.data_start + (cluster - 2) * self.sectors_per_cluster;
-        let zeros = [0u8; 512];
-        for s in 0..self.sectors_per_cluster {
-            self.disk.write_sector(first_sector + s, &zeros);
+        let mut sector = [0u8; 512];
+        sector[..32].copy_from_slice(&dir_entry(b".          ", 0x10, cluster));
+        sector[32..64].copy_from_slice(&dir_entry(b"..         ", 0x10, 0));
+        if !self.disk.write_sector(first_sector, &sector) {
+            return false;
         }
+        let zeros = [0u8; 512];
+        (1..self.sectors_per_cluster).all(|s| self.disk.write_sector(first_sector + s, &zeros))
     }
 
     /// Byte offset of a free 32-byte slot in the root directory (an 0x00
@@ -389,6 +393,15 @@ impl Fat {
     }
 }
 
+/// Build a 32-byte directory entry with size 0.
+fn dir_entry(name: &[u8; 11], attr: u8, cluster: u32) -> [u8; 32] {
+    let mut entry = [0u8; 32];
+    entry[..11].copy_from_slice(name);
+    entry[11] = attr;
+    entry[26..28].copy_from_slice(&(cluster as u16).to_le_bytes());
+    entry
+}
+
 /// Decode an 8.3 directory-entry name into "BASE.EXT" (uppercase, as stored
 /// on disk). Trailing padding spaces are trimmed.
 fn short_name(entry: &[u8]) -> String {
@@ -458,30 +471,27 @@ impl Filesystem for Fat {
             return false;
         }
 
-        // Directories need a cluster to live in; empty files use cluster 0.
-        let first_cluster = if is_dir {
-            let Some(cluster) = self.find_free_cluster() else {
-                return false;
-            };
-            if !self.write_fat_entry(cluster, 0xFFFF) {
-                return false;
-            }
-            self.zero_cluster(cluster);
-            cluster
-        } else {
-            0
-        };
-
+        // < check for room first, or a full root eats a cluster every try >
         let Some(slot) = self.find_free_root_slot() else {
             return false;
         };
 
-        let mut entry = [0u8; 32];
-        entry[..11].copy_from_slice(&short);
-        entry[11] = if is_dir { 0x10 } else { 0x20 }; // directory / archive
-        entry[26] = (first_cluster & 0xFF) as u8;
-        entry[27] = ((first_cluster >> 8) & 0xFF) as u8;
-        self.write_root_entry(slot, &entry)
+        // Empty files don't need a cluster yet.
+        if !is_dir {
+            return self.write_root_entry(slot, &dir_entry(&short, 0x20, 0));
+        }
+
+        let Some(cluster) = self.find_free_cluster() else {
+            return false;
+        };
+        let ok = self.write_fat_entry(cluster, 0xFFFF)
+            && self.init_dir_cluster(cluster)
+            && self.write_root_entry(slot, &dir_entry(&short, 0x10, cluster));
+        if !ok {
+            // < give it back >
+            self.write_fat_entry(cluster, 0);
+        }
+        ok
     }
 
     fn open(&self, path: &str) -> Option<OpenFile> {

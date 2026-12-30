@@ -213,8 +213,6 @@ python3 mkfont.py fonts/Inter.ttf 18
 - Single core; the scheduler is cooperative (async), not preemptive.
 - `FAT16`/`ATA` support root-level **creation** (File Explorer → right-click → New Folder / New File, persisted to `disk.img`), but not file-content writes yet.
 - The shell's menu labels (File/Edit/View) are visual only — no dropdown menus yet.
-- `kernel/.cargo/config.toml` contains a **machine-specific absolute path** to
-  `kernel/linker.ld`; update it if you move the project.
 - System call surface is intentionally minimal (file I/O + two windowing calls).
 
 ## Roadmap
