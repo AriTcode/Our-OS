@@ -7,6 +7,7 @@
 //! - Rounded-corner windows with right-side caption controls (minimize/maximize/close)
 //! - Real acrylic: the back buffer is box-blurred behind translucent surfaces
 
+use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::string::ToString;
@@ -16,6 +17,9 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 
 use crate::framebuffer;
 use crate::html;
+use crate::keyboard::{
+    CTRL_S, KEY_DELETE, KEY_DOWN, KEY_END, KEY_HOME, KEY_LEFT, KEY_PAGE_DOWN, KEY_PAGE_UP, KEY_RIGHT, KEY_UP,
+};
 use crate::mouse;
 use crate::net;
 use crate::rtc;
@@ -110,6 +114,7 @@ fn restyle_windows() {
                 load_explorer_dir(w, mount, path);
             }
             AppState::FileView { .. } => draw_file_view(w),
+            AppState::Notepad { .. } => draw_notepad(w),
             _ => {
                 let mut name = [0u8; 32];
                 let n = w.title_len.min(31);
@@ -281,6 +286,23 @@ enum AppState {
     /// A read-only view of a file's contents, opened by double-clicking it
     /// in the File Explorer.
     FileView { text: String },
+    /// A text editor window.
+    Notepad {
+        /// Raw bytes, so any file can be saved back exactly as it was.
+        text: Vec<u8>,
+        /// Where typing goes, as an index into `text`.
+        caret: usize,
+        /// Where the first visible line starts in `text`.
+        top: usize,
+        /// The x Up/Down try to stay on while passing shorter lines.
+        goal: Option<usize>,
+        /// Has changes that aren't saved.
+        dirty: bool,
+        /// Mount and path it was opened from or saved to. `None` = never saved.
+        file: Option<(usize, String)>,
+        /// Bottom line, e.g. "Saved".
+        status: &'static str,
+    },
     /// The Chrome-shaped browser.
     Browser {
         tabs: Vec<Tab>,
@@ -532,29 +554,21 @@ fn draw_explorer(win: &mut Window) {
     }
 }
 
-/// Read a file via the VFS and open it in a new read-only viewer window.
+/// Read a file via the VFS and open it in Notepad. Files too big to edit show
+/// their first part in a read-only viewer instead.
 fn open_file_viewer(mount: usize, path: &str, title: &str) {
-    // Cap how much of a file we'll load into a view window — this is a
-    // simple viewer, not a general-purpose editor.
     const MAX_PREVIEW: usize = 16 * 1024;
-    let Some(fd) = vfs::open_at(mount, path) else {
+    let Some(content) = vfs::read_all_at(mount, path) else {
+        crate::serial_println!("[explorer] could not open '{}'", path);
         return;
     };
-    let mut content = Vec::new();
-    let mut buf = [0u8; 512];
-    loop {
-        let n = vfs::read(fd, &mut buf).unwrap_or(0);
-        if n == 0 {
-            break;
-        }
-        content.extend_from_slice(&buf[..n]);
-        if content.len() >= MAX_PREVIEW {
-            break;
-        }
+    if content.len() <= NOTE_MAX_LEN {
+        open_note(mount, path, title, content);
+        return;
     }
-    vfs::close(fd);
-    let text = String::from_utf8_lossy(&content).into_owned();
 
+    let text = String::from_utf8_lossy(&content[..MAX_PREVIEW]).into_owned();
+    drop(content);
     let id = create_window(160, 110, 460, 320, title);
     let mut windows = WINDOWS.lock();
     if let Some(w) = windows.get_mut(id) {
@@ -662,15 +676,446 @@ fn win_mini_file(win: &mut Window, ox: usize, oy: usize) {
 }
 
 fn populate_notepad(win: &mut Window) {
-    framebuffer::draw_text(&mut win.pixels, win.w, 12, 8, "Untitled - Notepad", text());
-    framebuffer::draw_text(
-        &mut win.pixels,
-        win.w,
-        12,
-        8 + framebuffer::text_height() + 6,
-        "Type something...",
-        text_dim(),
-    );
+    win.app = AppState::Notepad {
+        text: Vec::new(),
+        caret: 0,
+        top: 0,
+        goal: None,
+        dirty: false,
+        file: None,
+        status: "New note",
+    };
+    draw_notepad(win);
+}
+
+/// Longest note Notepad will hold. The whole kernel shares a 16 MiB heap, so
+/// this can't go up much without growing that too.
+const NOTE_MAX_LEN: usize = 1024 * 1024;
+
+const NOTE_LINE_H: usize = 24;
+
+/// Text copied with Edit > Copy All / Cut All.
+static CLIPBOARD: spin::Mutex<Vec<u8>> = spin::Mutex::new(Vec::new());
+
+/// How many text lines fit above the status line.
+fn note_rows(win: &Window) -> usize {
+    (win.h.saturating_sub(8 + 32) / NOTE_LINE_H).max(1)
+}
+
+/// How wide a line can get before it wraps.
+fn note_width(win: &Window) -> usize {
+    win.w.saturating_sub(24)
+}
+
+/// Bytes taken by the character at `i`. UTF-8 characters and \r\n count as
+/// one, anything that isn't valid UTF-8 goes byte by byte.
+fn note_char_len(text: &[u8], i: usize) -> usize {
+    let rest = &text[i..];
+    let n = match rest[0] {
+        b'\r' if rest.get(1) == Some(&b'\n') => return 2,
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => return 1,
+    };
+    if rest.len() >= n && core::str::from_utf8(&rest[..n]).is_ok() { n } else { 1 }
+}
+
+/// Where the character before `i` starts.
+fn note_prev(text: &[u8], i: usize) -> usize {
+    let len = (2..=4).rev().find(|&n| i >= n && note_char_len(text, i - n) == n);
+    i.saturating_sub(len.unwrap_or(1))
+}
+
+fn note_newline(text: &[u8], i: usize) -> bool {
+    text[i] == b'\n' || (text[i] == b'\r' && text.get(i + 1) == Some(&b'\n'))
+}
+
+/// Pixel width of the character starting with `b`.
+fn note_advance(b: u8) -> usize {
+    if b == b'\t' { 4 * framebuffer::char_advance(b' ') } else { framebuffer::char_advance(b) }
+}
+
+/// End of the screen line starting at `start`, and where the next one starts
+/// (`None` on the last line). Both are the same spot if the line wrapped.
+fn note_line_end(text: &[u8], start: usize, max_w: usize) -> (usize, Option<usize>) {
+    let mut i = start;
+    let mut x = 0;
+    while i < text.len() {
+        let len = note_char_len(text, i);
+        if note_newline(text, i) {
+            return (i, Some(i + len));
+        }
+        x += note_advance(text[i]);
+        if x > max_w && i > start {
+            return (i, Some(i));
+        }
+        i += len;
+    }
+    (text.len(), None)
+}
+
+/// Start of the real line (not the wrapped one) that `pos` is on.
+fn note_paragraph(text: &[u8], pos: usize) -> usize {
+    text[..pos].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1)
+}
+
+/// Start of the screen line that `pos` is on.
+fn note_line_start(text: &[u8], pos: usize, max_w: usize) -> usize {
+    let mut start = note_paragraph(text, pos);
+    while let (_, Some(next)) = note_line_end(text, start, max_w) {
+        if next > pos {
+            break;
+        }
+        start = next;
+    }
+    start
+}
+
+/// Go up to `rows` screen lines back from the one starting at `line`.
+fn note_lines_up(text: &[u8], mut line: usize, mut rows: usize, max_w: usize) -> usize {
+    while rows > 0 && line > 0 {
+        // Lines only wrap forwards, so lay out the whole paragraph above.
+        let mut starts = VecDeque::new();
+        let mut at = note_paragraph(text, line - 1);
+        while at < line {
+            starts.push_back(at);
+            if starts.len() > rows {
+                starts.pop_front();
+            }
+            match note_line_end(text, at, max_w).1 {
+                Some(next) => at = next,
+                None => break,
+            }
+        }
+        rows -= starts.len();
+        line = starts[0];
+    }
+    line
+}
+
+/// Go up to `rows` screen lines forward.
+fn note_lines_down(text: &[u8], mut line: usize, rows: usize, max_w: usize) -> usize {
+    for _ in 0..rows {
+        match note_line_end(text, line, max_w).1 {
+            Some(next) => line = next,
+            None => break,
+        }
+    }
+    line
+}
+
+/// The spot on the line starting at `start` that's nearest to `x` pixels in.
+fn note_at_x(text: &[u8], start: usize, x: usize, max_w: usize) -> usize {
+    let (end, next) = note_line_end(text, start, max_w);
+    let mut i = start;
+    let mut cx = 0;
+    while i < end {
+        let adv = note_advance(text[i]);
+        if x < cx + adv / 2 {
+            return i;
+        }
+        cx += adv;
+        i += note_char_len(text, i);
+    }
+    // < the end of a wrapped line is already the start of the next one >
+    if next == Some(end) { note_prev(text, end) } else { end }
+}
+
+fn draw_notepad(win: &mut Window) {
+    let (rows, max_w) = (note_rows(win), note_width(win));
+    let (w, h) = (win.w, win.h);
+    let AppState::Notepad { text: note, caret, top, status, .. } = &mut win.app else {
+        return;
+    };
+    win.pixels.fill(surface_bright());
+
+    // Scroll just enough to keep the caret on screen.
+    let caret_line = note_line_start(note, *caret, max_w);
+    *top = note_line_start(note, (*top).min(caret_line), max_w);
+    if note_lines_down(note, *top, rows - 1, max_w) < caret_line {
+        *top = note_lines_up(note, caret_line, rows - 1, max_w);
+    }
+
+    let mut caret_at = (12, 8);
+    let mut line = *top;
+    for row in 0..rows {
+        let y = 8 + row * NOTE_LINE_H;
+        let (end, next) = note_line_end(note, line, max_w);
+        let mut x = 12;
+        let mut i = line;
+        while i < end {
+            if line == caret_line && i <= *caret {
+                caret_at = (x, y);
+            }
+            if note[i] != b'\t' {
+                framebuffer::draw_glyph(&mut win.pixels, w, x, y, note[i], text());
+            }
+            x += note_advance(note[i]);
+            i += note_char_len(note, i);
+        }
+        if line == caret_line && *caret >= end {
+            caret_at = (x, y);
+        }
+        match next {
+            Some(n) => line = n,
+            None => break,
+        }
+    }
+    let status = *status;
+
+    win_fill(win, caret_at.0, caret_at.1, 1, framebuffer::text_height(), text());
+    if h > 40 {
+        win_fill(win, 0, h - 28, w, 1, surface_border());
+        framebuffer::draw_text(&mut win.pixels, w, 12, h - 24, status, text_dim());
+    }
+}
+
+/// Move the caret to the character nearest a click.
+fn handle_notepad_click(win: &mut Window, cx: usize, cy: usize) {
+    let (row, max_w) = (cy.saturating_sub(8) / NOTE_LINE_H, note_width(win));
+    let row = row.min(note_rows(win) - 1);
+    if let AppState::Notepad { text, caret, top, goal, .. } = &mut win.app {
+        let line = note_lines_down(text, *top, row, max_w);
+        *caret = note_at_x(text, line, cx.saturating_sub(12), max_w);
+        *goal = None;
+    }
+    draw_notepad(win);
+}
+
+/// Type `s` at the caret.
+fn note_insert(win: &mut Window, s: &[u8]) {
+    if let AppState::Notepad { text, caret, goal, dirty, status, .. } = &mut win.app {
+        if text.len() + s.len() > NOTE_MAX_LEN {
+            *status = "Note is full";
+        } else if text.try_reserve(s.len()).is_err() {
+            *status = "Out of memory";
+        } else if !s.is_empty() {
+            text.splice(*caret..*caret, s.iter().copied());
+            *caret += s.len();
+            *goal = None;
+            *dirty = true;
+            *status = "Not saved";
+        }
+    }
+    draw_notepad(win);
+}
+
+fn handle_notepad_key(win: &mut Window, byte: u8) {
+    if matches!(byte, b'\n' | b' '..=b'~') {
+        note_insert(win, &[byte]);
+        return;
+    }
+    let (page, max_w) = (note_rows(win).max(2) - 1, note_width(win));
+    let AppState::Notepad { text, caret, goal, dirty, status, .. } = &mut win.app else {
+        return;
+    };
+    let line = note_line_start(text, *caret, max_w);
+
+    // Up and Down remember the column, everything else forgets it.
+    let target = match byte {
+        KEY_UP => Some(note_lines_up(text, line, 1, max_w)),
+        KEY_DOWN => Some(note_lines_down(text, line, 1, max_w)),
+        KEY_PAGE_UP => Some(note_lines_up(text, line, page, max_w)),
+        KEY_PAGE_DOWN => Some(note_lines_down(text, line, page, max_w)),
+        _ => None,
+    };
+    if let Some(target) = target {
+        let x = goal.unwrap_or_else(|| {
+            let mut x = 0;
+            let mut i = line;
+            while i < *caret {
+                x += note_advance(text[i]);
+                i += note_char_len(text, i);
+            }
+            x
+        });
+        *goal = Some(x);
+        *caret = note_at_x(text, target, x, max_w);
+        draw_notepad(win);
+        return;
+    }
+
+    *goal = None;
+    match byte {
+        KEY_LEFT => *caret = note_prev(text, *caret),
+        KEY_RIGHT if *caret < text.len() => *caret += note_char_len(text, *caret),
+        KEY_HOME => *caret = line,
+        KEY_END => *caret = note_at_x(text, line, usize::MAX, max_w),
+        // Backspace, then Delete.
+        0x08 if *caret > 0 => {
+            let start = note_prev(text, *caret);
+            text.drain(start..*caret);
+            *caret = start;
+            *dirty = true;
+            *status = "Not saved";
+        }
+        KEY_DELETE if *caret < text.len() => {
+            let len = note_char_len(text, *caret);
+            text.drain(*caret..*caret + len);
+            *dirty = true;
+            *status = "Not saved";
+        }
+        _ => return,
+    }
+    draw_notepad(win);
+}
+
+/// Open a file in Notepad. If it's already open, bring that window back
+/// instead, so unsaved typing isn't lost.
+fn open_note(mount: usize, path: &str, title: &str, content: Vec<u8>) {
+    let file = Some((mount, path.to_string()));
+    let open = WINDOWS
+        .lock()
+        .iter()
+        .position(|w| matches!(&w.app, AppState::Notepad { file: f, .. } if *f == file));
+    if let Some(id) = open {
+        focus_window(id);
+        return;
+    }
+    let plain = content.iter().all(|b| matches!(b, b' '..=b'~' | b'\n' | b'\r' | b'\t'));
+    let status = if plain { "Opened" } else { "Opened (? = can't be shown, but is kept)" };
+    let id = create_window(160, 110, 460, 320, title);
+    if let Some(w) = WINDOWS.lock().get_mut(id) {
+        w.app = AppState::Notepad {
+            text: content,
+            caret: 0,
+            top: 0,
+            goal: None,
+            dirty: false,
+            file,
+            status,
+        };
+        draw_notepad(w);
+    }
+    mark_content_dirty();
+}
+
+/// Show a window, on top and focused.
+fn focus_window(id: usize) {
+    let mut windows = WINDOWS.lock();
+    for (i, w) in windows.iter_mut().enumerate() {
+        w.focused = i == id;
+        if i == id {
+            w.visible = true;
+            w.minimized = false;
+            w.z = NEXT_Z.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    mark_content_dirty();
+}
+
+/// Save a Notepad window. Asks for a name if it doesn't have one yet, or if
+/// `ask` is set (Save As). `then_close` closes the window once it's saved.
+fn save_note(id: usize, ask: bool, then_close: bool) {
+    let file = match WINDOWS.lock().get(id).map(|w| &w.app) {
+        Some(AppState::Notepad { file, .. }) => file.clone(),
+        _ => return,
+    };
+    let Some((mount, path)) = file.filter(|_| !ask) else {
+        let name = free_name("NOTE", ".TXT");
+        *RENAME.lock() = Some(RenameState {
+            window: id,
+            mount: 0,
+            dir_path: Vec::new(),
+            old_name: String::new(),
+            text: name,
+            saving: true,
+            then_close,
+            error: None,
+        });
+        mark_content_dirty();
+        return;
+    };
+    let ok = with_note(id, |note| vfs::write_at(mount, &path, note)).unwrap_or(false);
+    if let Some(w) = WINDOWS.lock().get_mut(id) {
+        if let AppState::Notepad { dirty, status, .. } = &mut w.app {
+            *dirty &= !ok;
+            *status = if ok { "Saved" } else { "Couldn't save (disk full or read-only)" };
+        }
+        if ok && then_close {
+            close_window(w);
+        } else {
+            draw_notepad(w);
+        }
+    }
+    mark_content_dirty();
+}
+
+/// Run `f` on a note's text without `WINDOWS` locked or a second copy of it.
+fn with_note<R>(id: usize, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    let note = match WINDOWS.lock().get_mut(id).map(|w| &mut w.app) {
+        Some(AppState::Notepad { text, .. }) => core::mem::take(text),
+        _ => return None,
+    };
+    let result = f(&note);
+    // < dont skip > the window has no text until this runs
+    if let Some(AppState::Notepad { text, .. }) = WINDOWS.lock().get_mut(id).map(|w| &mut w.app) {
+        *text = note;
+    }
+    Some(result)
+}
+
+/// Whether the root already has something called `name`, on any mount.
+fn name_taken(name: &str) -> bool {
+    vfs::list().iter().any(|(n, _, _)| n.eq_ignore_ascii_case(name))
+}
+
+/// First unused name out of NOTE.TXT, NOTE2.TXT, ...
+fn free_name(base: &str, ext: &str) -> String {
+    let mut name = format!("{}{}", base, ext);
+    let mut n = 2;
+    while name_taken(&name) {
+        name = format!("{}{}{}", base, n, ext);
+        n += 1;
+    }
+    name
+}
+
+/// Enter in the Save box: write the note under the typed name. On a bad name
+/// the box stays open and says why.
+fn finish_save_as(mut r: RenameState) {
+    let name = r.text.to_ascii_uppercase();
+    let valid = !name.is_empty()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-~".contains(&b));
+    let saved = if !valid {
+        r.error = Some("Use letters and numbers, like NOTE.TXT");
+        None
+    } else if name_taken(&name) {
+        r.error = Some("That name is taken");
+        None
+    } else {
+        r.error = Some("Couldn't save (8 letters max, or disk full)");
+        with_note(r.window, |note| vfs::write_new(&name, note)).flatten()
+    };
+    let Some(mount) = saved else {
+        *RENAME.lock() = Some(r);
+        return;
+    };
+
+    let mut windows = WINDOWS.lock();
+    if let Some(w) = windows.get_mut(r.window) {
+        w.title = [0; 32];
+        w.title[..name.len()].copy_from_slice(name.as_bytes());
+        w.title_len = name.len();
+        if let AppState::Notepad { file, dirty, status, .. } = &mut w.app {
+            *file = Some((mount, name));
+            *dirty = false;
+            *status = "Saved";
+        }
+        if r.then_close {
+            close_window(w);
+        } else {
+            draw_notepad(w);
+        }
+    }
+    // Show the new file in any open Explorer.
+    for w in windows.iter_mut() {
+        if let AppState::Explorer { mount, path, .. } = &w.app {
+            let (mount, path) = (*mount, path.clone());
+            load_explorer_dir(w, mount, path);
+        }
+    }
 }
 
 fn populate_settings(win: &mut Window) {
@@ -1662,6 +2107,19 @@ enum MenuAction {
     Refresh,
     /// Open Settings on the Personalization (wallpaper) page.
     Personalization,
+    NewNote,
+    Save,
+    SaveAs,
+    CutAll,
+    CopyAll,
+    Paste,
+    ToggleTheme,
+    Minimize,
+    Maximize,
+    CloseWindow,
+    About,
+    /// A greyed-out placeholder row.
+    Nothing,
 }
 
 /// An open context menu: its items, position, and the window it belongs to
@@ -1690,6 +2148,12 @@ struct RenameState {
     old_name: String,
     /// The text field's current contents, edited in place as the user types.
     text: String,
+    /// The box is asking for a Notepad file name instead of renaming.
+    saving: bool,
+    /// Close the note's window once it's saved.
+    then_close: bool,
+    /// Shown in place of the hint after a failed save.
+    error: Option<&'static str>,
 }
 
 /// The open rename box, or `None`.
@@ -1725,6 +2189,7 @@ fn open_context_menu(x: usize, y: usize, items: Vec<(String, MenuAction)>, owner
 
 /// Dismiss the open context menu, if any.
 fn close_context_menu() {
+    OPEN_TITLE.store(usize::MAX, Ordering::Relaxed);
     if MENU.lock().take().is_some() {
         mark_content_dirty();
     }
@@ -1749,6 +2214,8 @@ fn take_context_menu_action(mx: i32, my: i32) -> Option<(Option<usize>, MenuActi
     }
     let owner = m.owner;
     let action = menu.take().unwrap().items.remove(idx).1;
+    OPEN_TITLE.store(usize::MAX, Ordering::Relaxed);
+    mark_content_dirty();
     Some((owner, action))
 }
 
@@ -1765,10 +2232,11 @@ fn draw_context_menu() {
     let (mx, my) = mouse::position();
     let mx = mx as usize;
     let my = my as usize;
-    for (i, (label, _)) in m.items.iter().enumerate() {
+    for (i, (label, action)) in m.items.iter().enumerate() {
+        let nothing = matches!(action, MenuAction::Nothing);
         let iy = m.y + MENU_PAD + i * MENU_ITEM_H;
         let hover = mx >= m.x && mx < m.x + m.w && my >= iy && my < iy + MENU_ITEM_H;
-        if hover {
+        if hover && !nothing {
             framebuffer::fill_rounded_rect_alpha(
                 m.x + 4,
                 iy,
@@ -1783,7 +2251,7 @@ fn draw_context_menu() {
             m.x + 14,
             iy + (MENU_ITEM_H - framebuffer::text_height()) / 2,
             label,
-            text(),
+            if nothing { text_dim() } else { text() },
         );
     }
 }
@@ -1895,7 +2363,282 @@ fn run_menu_action(action: MenuAction, owner: Option<usize>) {
             }
         }
         MenuAction::Personalization => open_settings_personalization(),
+        MenuAction::NewNote => {
+            create_app_window("Notepad");
+        }
+        MenuAction::Save | MenuAction::SaveAs => {
+            if let Some(id) = owner {
+                save_note(id, matches!(action, MenuAction::SaveAs), false);
+            }
+        }
+        MenuAction::ToggleTheme => toggle_theme(),
+        MenuAction::About => open_or_focus("About OS"),
+        MenuAction::CutAll
+        | MenuAction::CopyAll
+        | MenuAction::Paste
+        | MenuAction::Minimize
+        | MenuAction::Maximize
+        | MenuAction::CloseWindow => {
+            let mut windows = WINDOWS.lock();
+            if let Some(w) = owner.and_then(|id| windows.get_mut(id)) {
+                run_window_action(action, w);
+            }
+            mark_content_dirty();
+        }
+        MenuAction::Nothing => {}
     }
+}
+
+/// The menu actions that only touch their own window.
+fn run_window_action(action: MenuAction, w: &mut Window) {
+    match action {
+        MenuAction::Minimize => w.minimized = true,
+        MenuAction::CloseWindow => request_close(w),
+        MenuAction::Maximize => {
+            let (sw, sh) = framebuffer::screen_size();
+            toggle_maximize(w, sw, sh);
+        }
+        MenuAction::Paste => note_insert(w, &CLIPBOARD.lock()),
+        MenuAction::CutAll | MenuAction::CopyAll => {
+            if let AppState::Notepad { text, caret, goal, dirty, status, .. } = &mut w.app {
+                *goal = None;
+                if matches!(action, MenuAction::CutAll) {
+                    *CLIPBOARD.lock() = core::mem::take(text);
+                    *caret = 0;
+                    *dirty = true;
+                    *status = "Not saved";
+                } else {
+                    *CLIPBOARD.lock() = text.clone();
+                    *status = "Copied";
+                }
+            }
+            draw_notepad(w);
+        }
+        _ => {}
+    }
+}
+
+// ── Closing windows ──────────────────────────────────────────────────────────
+
+/// The Notepad window waiting on "Save changes?", or `None`. While it's open
+/// it takes every click and key press.
+static CLOSING: spin::Mutex<Option<usize>> = spin::Mutex::new(None);
+
+enum CloseAnswer {
+    Save,
+    Discard,
+    Cancel,
+}
+
+/// Close a window, or ask first if it's a note with unsaved changes.
+fn request_close(w: &mut Window) {
+    // Drop the Save As box if it was open for this window.
+    let mut rename = RENAME.lock();
+    if rename.as_ref().is_some_and(|r| r.saving && r.window == w.id) {
+        *rename = None;
+    }
+    drop(rename);
+
+    let unsaved = match &w.app {
+        // < an empty note with no file has nothing to lose >
+        AppState::Notepad { text, file, dirty, .. } => *dirty && (file.is_some() || !text.is_empty()),
+        _ => false,
+    };
+    if unsaved {
+        *CLOSING.lock() = Some(w.id);
+    } else {
+        close_window(w);
+    }
+}
+
+/// Close a window right away. Notes are thrown out of memory too, so opening
+/// the file again reads what's really on disk.
+fn close_window(w: &mut Window) {
+    w.visible = false;
+    if matches!(&w.app, AppState::Notepad { .. }) {
+        w.app = AppState::None;
+        w.title_len = 0;
+        w.pixels = Vec::new();
+    }
+}
+
+fn answer_close(answer: CloseAnswer) {
+    let Some(id) = CLOSING.lock().take() else { return };
+    match answer {
+        CloseAnswer::Save => {
+            // Stays open if the save fails, or while it asks for a name.
+            focus_window(id);
+            save_note(id, false, true);
+        }
+        CloseAnswer::Discard => {
+            if let Some(w) = WINDOWS.lock().get_mut(id) {
+                close_window(w);
+            }
+        }
+        CloseAnswer::Cancel => focus_window(id),
+    }
+    mark_content_dirty();
+}
+
+const CLOSE_BOX_W: usize = 380;
+const CLOSE_BOX_H: usize = 124;
+
+/// Top-left corner of the "Save changes?" box.
+fn close_box_pos() -> (usize, usize) {
+    let (sw, sh) = framebuffer::screen_size();
+    (sw.saturating_sub(CLOSE_BOX_W) / 2, sh.saturating_sub(CLOSE_BOX_H) / 2)
+}
+
+/// Each button's label, x offset in the box, width and what it does.
+const CLOSE_BUTTONS: [(&str, usize, usize, CloseAnswer); 3] = [
+    ("Save", 16, 108, CloseAnswer::Save),
+    ("Don't Save", 136, 108, CloseAnswer::Discard),
+    ("Cancel", 256, 108, CloseAnswer::Cancel),
+];
+const CLOSE_BUTTON_Y: usize = 76;
+const CLOSE_BUTTON_H: usize = 32;
+
+/// The button at `(mx, my)`, if any.
+fn close_box_hit(mx: i32, my: i32) -> Option<CloseAnswer> {
+    let (x, y) = close_box_pos();
+    let (dx, dy) = (mx - x as i32, my - (y + CLOSE_BUTTON_Y) as i32);
+    if dy < 0 || dy >= CLOSE_BUTTON_H as i32 {
+        return None;
+    }
+    CLOSE_BUTTONS
+        .into_iter()
+        .find(|b| dx >= b.1 as i32 && dx < (b.1 + b.2) as i32)
+        .map(|b| b.3)
+}
+
+fn draw_close_box() {
+    let Some(id) = *CLOSING.lock() else { return };
+    let name = match WINDOWS.lock().get(id).map(|w| &w.app) {
+        Some(AppState::Notepad { file: Some((_, path)), .. }) => {
+            path.rsplit('/').next().unwrap_or(path).to_string()
+        }
+        _ => String::from("this note"),
+    };
+    let (x, y) = close_box_pos();
+    framebuffer::draw_drop_shadow(x, y, CLOSE_BOX_W, CLOSE_BOX_H, 10, 4);
+    rounded_surface(x, y, CLOSE_BOX_W, CLOSE_BOX_H, 10, surface_bright(), surface_border());
+    framebuffer::put_text(x + 16, y + 14, &format!("Save changes to {}?", name), text());
+    framebuffer::put_text(x + 16, y + 42, "They'll be lost if you don't save.", text_dim());
+
+    for (label, bx, bw, answer) in CLOSE_BUTTONS {
+        let main = matches!(answer, CloseAnswer::Save);
+        let fill = if main { accent() } else { surface() };
+        let color = if main { framebuffer::rgb(0xFF, 0xFF, 0xFF) } else { text() };
+        let by = y + CLOSE_BUTTON_Y;
+        rounded_surface(x + bx, by, bw, CLOSE_BUTTON_H, 6, fill, surface_border());
+        let tx = x + bx + (bw - framebuffer::text_width(label)) / 2;
+        framebuffer::put_text(tx, by + (CLOSE_BUTTON_H - framebuffer::text_height()) / 2, label, color);
+    }
+}
+
+// ── Menu bar menus ───────────────────────────────────────────────────────────
+
+const MENU_TITLES: &[&str] = &["File", "Edit", "View", "Window", "Help"];
+
+/// Which `MENU_TITLES` entry is open, so clicking it again closes it.
+static OPEN_TITLE: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// X position and width of each menu title, after the active app's name.
+fn menu_title_spans(app_name: &str) -> Vec<(usize, usize)> {
+    let app_x = 28 + framebuffer::text_width("Our OS") + 18;
+    let mut x = app_x + framebuffer::text_width(app_name) + 18;
+    MENU_TITLES
+        .iter()
+        .map(|t| {
+            let w = framebuffer::text_width(t);
+            let span = (x, w);
+            x += w + 18;
+            span
+        })
+        .collect()
+}
+
+/// The focused window's id and title, or `None` and "Desktop".
+fn active_window() -> (Option<usize>, String) {
+    let windows = WINDOWS.lock();
+    match windows.iter().find(|w| w.focused && w.visible && !w.minimized) {
+        Some(w) => {
+            let title = core::str::from_utf8(&w.title[..w.title_len]).unwrap_or("");
+            (Some(w.id), title.to_string())
+        }
+        None => (None, String::from("Desktop")),
+    }
+}
+
+/// Open the menu whose title is under `mx`. Returns `false` on a miss.
+fn open_title_menu(mx: i32) -> bool {
+    let (owner, app_name) = active_window();
+    let spans = menu_title_spans(&app_name);
+    let Some(i) = spans.iter().position(|&(x, w)| {
+        mx >= x as i32 - 9 && mx < (x + w + 9) as i32
+    }) else {
+        return false;
+    };
+    let items = title_menu_items(i, owner);
+    open_context_menu(spans[i].0.saturating_sub(14), MENU_BAR_H, items, owner);
+    OPEN_TITLE.store(i, Ordering::Relaxed);
+    true
+}
+
+/// What's in menu `title` depends on the app in front.
+fn title_menu_items(title: usize, owner: Option<usize>) -> Vec<(String, MenuAction)> {
+    let windows = WINDOWS.lock();
+    let win = owner.and_then(|id| windows.get(id));
+    let notepad = matches!(win.map(|w| &w.app), Some(AppState::Notepad { .. }));
+    let mut items: Vec<(&str, MenuAction)> = Vec::new();
+    match MENU_TITLES[title] {
+        "File" => {
+            items.push(("New Note", MenuAction::NewNote));
+            if notepad {
+                items.push(("Save  (Ctrl+S)", MenuAction::Save));
+                items.push(("Save As...", MenuAction::SaveAs));
+            }
+            if let Some(AppState::Explorer { path, .. }) = win.map(|w| &w.app) {
+                if path.is_empty() {
+                    items.push(("New Folder", MenuAction::NewFolder));
+                    items.push(("New File", MenuAction::NewFile));
+                }
+            }
+        }
+        "Edit" => {
+            if notepad {
+                items.push(("Cut All", MenuAction::CutAll));
+                items.push(("Copy All", MenuAction::CopyAll));
+                items.push(("Paste", MenuAction::Paste));
+            }
+            if let Some(AppState::Explorer { path, selected: Some(row), .. }) = win.map(|w| &w.app) {
+                // < row 0 is ".." inside a folder >
+                if path.is_empty() || *row > 0 {
+                    items.push(("Rename", MenuAction::Rename));
+                }
+            }
+        }
+        "View" => {
+            let dark = THEME.load(Ordering::Relaxed);
+            items.push((if dark { "Light Mode" } else { "Dark Mode" }, MenuAction::ToggleTheme));
+            items.push(("Change Wallpaper", MenuAction::Personalization));
+            if matches!(win.map(|w| &w.app), Some(AppState::Explorer { .. })) {
+                items.push(("Refresh", MenuAction::Refresh));
+            }
+        }
+        "Window" => {
+            if let Some(w) = win {
+                items.push(("Minimize", MenuAction::Minimize));
+                items.push((if w.maximized { "Restore" } else { "Maximize" }, MenuAction::Maximize));
+                items.push(("Close", MenuAction::CloseWindow));
+            }
+        }
+        _ => items.push(("About Our OS", MenuAction::About)),
+    }
+    if items.is_empty() {
+        items.push(("Nothing here yet", MenuAction::Nothing));
+    }
+    items.into_iter().map(|(s, a)| (s.to_string(), a)).collect()
 }
 
 /// Open the rename box for the currently-selected row in Explorer window
@@ -1924,6 +2667,9 @@ fn start_rename(window: usize) {
         dir_path: path.clone(),
         old_name: name.clone(),
         text: name.clone(),
+        saving: false,
+        then_close: false,
+        error: None,
     };
     drop(windows);
     *RENAME.lock() = Some(state);
@@ -2096,6 +2842,12 @@ fn handle_client_click(window_id: usize, w: &mut Window, mx: i32, my: i32) -> Op
             PendingOpen::ViewFile { mount: target_mount, path: full_path, title: name.clone() }
         });
     }
+    if matches!(&w.app, AppState::Notepad { .. }) {
+        let cx = (mx - w.x) as usize;
+        let cy = (my - (w.y + TITLE_H as i32)) as usize;
+        handle_notepad_click(w, cx, cy);
+        return None;
+    }
     if matches!(&w.app, AppState::Settings { .. }) {
         let cx = (mx - w.x) as usize;
         let cy = (my - (w.y + TITLE_H as i32)) as usize;
@@ -2206,6 +2958,16 @@ pub fn handle_mouse() {
         mark_content_dirty();
     }
 
+    // "Save changes?" has to be answered first.
+    if CLOSING.lock().is_some() {
+        if left && !prev {
+            if let Some(answer) = close_box_hit(mx, my) {
+                answer_close(answer);
+            }
+        }
+        return;
+    }
+
     // ── Right-click: dismiss whatever menu is open, then offer the context
     // menu of whatever's under the cursor — the File Explorer's inside an
     // Explorer window, the desktop's (Change Wallpaper) on empty desktop.
@@ -2229,7 +2991,17 @@ pub fn handle_mouse() {
         if left && !prev {
             match take_context_menu_action(mx, my) {
                 Some((owner, action)) => run_menu_action(action, owner),
-                None => close_context_menu(),
+                None => {
+                    let was = OPEN_TITLE.load(Ordering::Relaxed);
+                    close_context_menu();
+                    // Clicking another title switches menus, the same one closes.
+                    if my < MENU_BAR_H as i32
+                        && open_title_menu(mx)
+                        && OPEN_TITLE.load(Ordering::Relaxed) == was
+                    {
+                        close_context_menu();
+                    }
+                }
             }
         }
         return;
@@ -2255,6 +3027,8 @@ pub fn handle_mouse() {
         if my < MENU_BAR_H as i32 {
             if let Some(action) = menu_bar_hit(mx, sw) {
                 handle_taskbar(action);
+            } else {
+                open_title_menu(mx);
             }
             return;
         }
@@ -2295,7 +3069,7 @@ pub fn handle_mouse() {
                 let min_x = w.x + w.w as i32 - 120;
 
                 if mx >= close_x {
-                    w.visible = false;
+                    request_close(w);
                     mark_content_dirty();
                     return;
                 }
@@ -2375,6 +3149,7 @@ fn toggle_maximize(w: &mut Window, sw: usize, sh: usize) {
         w.maximized = true;
     }
     w.pixels.resize(w.w * w.h, surface_bright());
+    draw_notepad(w); // < does nothing for other apps >
     mark_content_dirty();
 }
 
@@ -2474,7 +3249,9 @@ fn handle_rename_key(byte: u8) {
             // Enter: confirm. Take the state so the box closes regardless
             // of whether the rename actually succeeds.
             let Some(r) = RENAME.lock().take() else { return };
-            if r.text.is_empty() || r.text == r.old_name {
+            if r.saving {
+                finish_save_as(r);
+            } else if r.text.is_empty() || r.text == r.old_name {
                 // Nothing to do (empty or unchanged) — just close.
             } else if vfs::rename_at(r.mount, &r.dir_path.join("/"), &r.old_name, &r.text) {
                 let mut windows = WINDOWS.lock();
@@ -2513,6 +3290,15 @@ fn handle_rename_key(byte: u8) {
 }
 
 pub fn handle_key(byte: u8) {
+    if CLOSING.lock().is_some() {
+        match byte {
+            b'\n' => answer_close(CloseAnswer::Save),
+            0x1B => answer_close(CloseAnswer::Cancel),
+            _ => {}
+        }
+        return;
+    }
+
     // The rename box, if open, swallows every keystroke.
     if RENAME.lock().is_some() {
         handle_rename_key(byte);
@@ -2548,6 +3334,18 @@ pub fn handle_key(byte: u8) {
     };
     if browser_typing {
         handle_browser_key(w, byte);
+        return;
+    }
+
+    if matches!(&w.app, AppState::Notepad { .. }) {
+        if byte == CTRL_S {
+            let id = w.id;
+            drop(windows);
+            save_note(id, false, false);
+        } else {
+            handle_notepad_key(w, byte);
+            mark_content_dirty();
+        }
         return;
     }
 
@@ -2636,6 +3434,8 @@ pub fn composite() {
         draw_rename_box();
     }
 
+    draw_close_box();
+
     // 8. Cursor on top.
     draw_cursor();
 }
@@ -2652,14 +3452,20 @@ fn draw_rename_box() {
 
     framebuffer::draw_drop_shadow(x, y, w, h, 10, 4);
     rounded_surface(x, y, w, h, 10, surface_bright(), surface_border());
-    framebuffer::put_text(x + 16, y + 14, "Rename", text());
+    let heading = if r.saving { "Save as" } else { "Rename" };
+    framebuffer::put_text(x + 16, y + 14, heading, text());
 
     rounded_surface(x + 16, y + 44, w - 32, 32, 6, surface(), surface_border());
     framebuffer::put_text(x + 24, y + 52, &r.text, text());
     let caret_x = x + 24 + framebuffer::text_width(&r.text) + 1;
     framebuffer::fill_rect(caret_x, y + 50, 1, framebuffer::text_height(), text());
 
-    framebuffer::put_text(x + 16, y + h - 26, "Enter to confirm, Esc to cancel", text_dim());
+    match r.error {
+        Some(e) => framebuffer::put_text(x + 16, y + h - 26, e, danger()),
+        None => {
+            framebuffer::put_text(x + 16, y + h - 26, "Enter to confirm, Esc to cancel", text_dim())
+        }
+    }
 }
 
 /// Whether the *desktop* (anything besides pure cursor position — windows,
@@ -3226,31 +4032,17 @@ fn draw_menu_bar(sw: usize, _sh: usize) {
 
     // The focused window's title (the "active app"), or "Desktop" when nothing
     // is focused — mirroring macOS showing "Finder" on an empty desktop.
-    let mut title_buf = [0u8; 32];
-    let title_len = {
-        let windows = WINDOWS.lock();
-        match windows.iter().find(|w| w.focused && w.visible && !w.minimized) {
-            Some(w) => {
-                let n = w.title_len.min(31);
-                title_buf[..n].copy_from_slice(&w.title[..n]);
-                n
-            }
-            None => 0,
-        }
-    };
-    let app_name = if title_len > 0 {
-        core::str::from_utf8(&title_buf[..title_len]).unwrap_or("")
-    } else {
-        "Desktop"
-    };
+    let (_, app_name) = active_window();
     let app_x = 28 + framebuffer::text_width("Our OS") + 18;
-    framebuffer::put_text(app_x, ty, app_name, text());
+    framebuffer::put_text(app_x, ty, &app_name, text());
 
     // Standard macOS-style application menus after the app name.
-    let mut menu_x = app_x + framebuffer::text_width(app_name) + 18;
-    for item in ["File", "Edit", "View", "Window", "Help"] {
-        framebuffer::put_text(menu_x, ty, item, text_dim());
-        menu_x += framebuffer::text_width(item) + 18;
+    let open = OPEN_TITLE.load(Ordering::Relaxed);
+    for (i, (x, w)) in menu_title_spans(&app_name).into_iter().enumerate() {
+        if i == open {
+            framebuffer::fill_rect_alpha(x - 9, 0, w + 18, MENU_BAR_H - 1, text_dim(), 40);
+        }
+        framebuffer::put_text(x, ty, MENU_TITLES[i], text_dim());
     }
 
     // Right: network status, theme toggle, date, time.
