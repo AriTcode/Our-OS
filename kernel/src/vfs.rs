@@ -71,9 +71,7 @@ pub trait Filesystem: Send + Sync {
         false
     }
 
-    /// Replace the contents of the file at `path`, creating it if it's a new
-    /// name in the root. Returns `false` when the format is read-only, the
-    /// path is invalid, or the disk is full.
+    // save file
     fn write(&self, _path: &str, _data: &[u8]) -> bool {
         false
     }
@@ -137,14 +135,12 @@ pub fn rename_at(mount: usize, dir_path: &str, old: &str, new: &str) -> bool {
     }
 }
 
-/// Save `data` over the file at `path` on the given mount.
 pub fn write_at(mount: usize, path: &str, data: &[u8]) -> bool {
     let fss = FS.lock();
     fss.get(mount).is_some_and(|fs| fs.write(path, data))
 }
 
-/// Save `data` as a file in the root of the newest writable mount (see
-/// [`create`]). Returns the mount it landed on.
+// save new file
 pub fn write_new(name: &str, data: &[u8]) -> Option<usize> {
     let fss = FS.lock();
     (0..fss.len()).rev().find(|&i| fss[i].write(name, data))
@@ -168,8 +164,7 @@ pub fn open(path: &str) -> Option<usize> {
     Some(insert_open_file(file))
 }
 
-/// The whole contents of the file at `path` on a specific mount. The File
-/// Explorer uses this, since it knows which mount each file came from.
+// read whole file
 pub fn read_all_at(mount: usize, path: &str) -> Option<Vec<u8>> {
     let fss = FS.lock();
     Some(fss.get(mount)?.open(path)?.data)

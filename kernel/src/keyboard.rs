@@ -28,10 +28,9 @@ use crate::task::TaskId;
 const PS2_DATA: u16 = 0x60;
 const PS2_STATUS: u16 = 0x64;
 
-/// What Ctrl+S is delivered as.
 pub const CTRL_S: u8 = 0x13;
 
-// Keys with no ASCII code. Nothing we can type goes above 0x7E.
+// extra keys
 pub const KEY_UP: u8 = 0x80;
 pub const KEY_DOWN: u8 = 0x81;
 pub const KEY_LEFT: u8 = 0x82;
@@ -46,11 +45,10 @@ pub const KEY_DELETE: u8 = 0x88;
 
 /// True while either Shift key is held down.
 static SHIFT: AtomicBool = AtomicBool::new(false);
-/// True while either Ctrl key is held down.
 static CTRL: AtomicBool = AtomicBool::new(false);
 /// Caps Lock toggle.
 static CAPS_LOCK: AtomicBool = AtomicBool::new(false);
-/// The last byte was 0xE0, which comes before arrows and other extra keys.
+// arrow key prefix
 static EXTENDED: AtomicBool = AtomicBool::new(false);
 
 // ── Echo ring buffer ─────────────────────────────────────────────────────────
@@ -241,7 +239,7 @@ pub fn handle_scancode(scancode: u8) {
     // Track modifiers (their release events must not echo anything).
     match code {
         0x2A | 0x36 => {
-            // < not a real Shift > keyboards send E0 2A around arrow keys
+            // fake Shift
             if extended {
                 return;
             }
@@ -266,7 +264,7 @@ pub fn handle_scancode(scancode: u8) {
         return;
     }
 
-    // Ctrl+S is the only shortcut so far; other Ctrl combos type nothing.
+    // shortcuts
     if CTRL.load(Ordering::Relaxed) {
         if code == 0x1F {
             push_byte(CTRL_S);
@@ -285,7 +283,7 @@ pub fn handle_scancode(scancode: u8) {
             }
         }
         0x39 => push_byte(b' '), // space
-        // Also what the numpad sends for these, so it works as arrows too.
+        // arrows and numpad
         0x48 => push_byte(KEY_UP),
         0x50 => push_byte(KEY_DOWN),
         0x4B => push_byte(KEY_LEFT),

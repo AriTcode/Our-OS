@@ -330,8 +330,7 @@ pub fn new_user_pml4() -> usize {
     user_pml4
 }
 
-/// Whether every page of `vaddr..vaddr+len` is mapped for ring 3 in the
-/// address space that's active right now. Stops at the first missing page.
+// check program memory
 pub fn user_range_mapped(vaddr: usize, len: usize) -> bool {
     if len == 0 {
         return true;
@@ -342,7 +341,7 @@ pub fn user_range_mapped(vaddr: usize, len: usize) -> bool {
     let root = table(cr3 & ADDR_MASK as usize);
 
     let first = vaddr & !(PAGE_SIZE - 1);
-    // < user pages are always 4K, map_user_page never makes huge ones >
+    // 4K pages only
     (first..vaddr + len).step_by(PAGE_SIZE).all(|page| unsafe {
         let need = PRESENT | USER;
         next_table_or(root, pml4_index(page), false, 0)

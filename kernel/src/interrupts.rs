@@ -312,13 +312,12 @@ pub fn tick() {
     crate::task::wake_due_sleepers();
 }
 
-/// If the fault came from a ring-3 program, end that program and move on.
-/// Returns only when the kernel itself faulted.
+// end crashed program
 fn kill_if_user(frame: &InterruptStackFrame) {
     if frame.code_segment & 3 != 3 {
         return;
     }
-    // < dont remove > exit_current expects the kernel GS, same as a syscall
+    // DO NOT REMOVE
     unsafe { core::arch::asm!("swapgs", options(nostack)) };
     crate::process::exit_current(crate::process::CRASH_EXIT_CODE)
 }

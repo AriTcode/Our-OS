@@ -153,7 +153,6 @@ impl Fat {
         self.find_free_clusters(1)?.pop()
     }
 
-    /// Find `n` free clusters, or `None` if there aren't that many left.
     fn find_free_clusters(&self, n: usize) -> Option<Vec<u32>> {
         let free: Vec<u32> = (2..self.cluster_count() + 2)
             .filter(|&c| self.next_cluster(c) == 0)
@@ -162,8 +161,7 @@ impl Fat {
         (free.len() == n).then_some(free)
     }
 
-    /// Write `data` into `clusters` and link them into one chain. The unused
-    /// end of the last cluster is zeroed.
+    // write data and link it
     fn write_chain(&self, clusters: &[u32], data: &[u8]) -> bool {
         let per_cluster = self.sectors_per_cluster as usize;
         for (i, chunk) in data.chunks(512).enumerate() {
@@ -180,12 +178,12 @@ impl Fat {
         })
     }
 
-    /// The clusters of the chain starting at `first`.
+    // all clusters in file
     fn chain(&self, first: u32) -> Vec<u32> {
         let max = self.cluster_count();
         let mut out = Vec::new();
         let mut cluster = first;
-        // < the length check stops a broken disk from looping forever >
+        // stop endless loops
         while cluster >= 2 && cluster < max + 2 && out.len() < max as usize {
             out.push(cluster);
             cluster = self.next_cluster(cluster);
@@ -193,8 +191,7 @@ impl Fat {
         out
     }
 
-    /// Set up a new folder's cluster: `.` and `..` first, the rest zeroed.
-    /// Folders are only ever created in the root, so `..` is cluster 0.
+    // add . and ..
     fn init_dir_cluster(&self, cluster: u32) -> bool {
         let first_sector = self.data_start + (cluster - 2) * self.sectors_per_cluster;
         let mut sector = [0u8; 512];
@@ -429,7 +426,6 @@ impl Fat {
     }
 }
 
-/// Build a 32-byte directory entry with size 0.
 fn dir_entry(name: &[u8; 11], attr: u8, cluster: u32) -> [u8; 32] {
     let mut entry = [0u8; 32];
     entry[..11].copy_from_slice(name);
@@ -507,12 +503,12 @@ impl Filesystem for Fat {
             return false;
         }
 
-        // < check for room first, or a full root eats a cluster every try >
+        // check for space
         let Some(slot) = self.find_free_root_slot() else {
             return false;
         };
 
-        // Empty files don't need a cluster yet.
+        // empty file
         if !is_dir {
             return self.write_root_entry(slot, &dir_entry(&short, 0x20, 0));
         }
@@ -524,7 +520,7 @@ impl Filesystem for Fat {
             && self.init_dir_cluster(cluster)
             && self.write_root_entry(slot, &dir_entry(&short, 0x10, cluster));
         if !ok {
-            // < give it back >
+            // free it
             self.write_fat_entry(cluster, 0);
         }
         ok
@@ -612,7 +608,7 @@ impl Filesystem for Fat {
             return false;
         };
 
-        // `create` only works in the root, so a new file has to go there.
+        // new files go in root
         if self.find_entry_offset(dir, &short).is_none()
             && (dir.is_some() || !self.create(name, false))
         {
@@ -624,13 +620,13 @@ impl Filesystem for Fat {
         let start = offset as usize;
         let mut entry = [0u8; 32];
         entry.copy_from_slice(&self.read_dir(dir)[start..start + 32]);
+        // folder or read-only
         if entry[11] & 0x11 != 0 {
-            return false; // a folder, or marked read-only
+            return false;
         }
         let old = u16::from_le_bytes([entry[26], entry[27]]) as u32;
 
-        // < order matters > new data goes in free space and the entry flips
-        // over last, so a failed save leaves the old file alone.
+        // SWITCH TO NEW DATA LAST
         entry[26..28].copy_from_slice(&(new.first().map_or(0, |&c| c as u16)).to_le_bytes());
         entry[28..32].copy_from_slice(&(data.len() as u32).to_le_bytes());
         let ok = self.write_chain(&new, data) && self.write_dir_entry(dir, offset, &entry);
